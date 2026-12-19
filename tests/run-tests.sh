@@ -30,6 +30,8 @@ FAST_TESTS=(
   test-regression-fixes
   test-copy-network
   test-logic-fixes
+  test-matrix-contract
+  test-helper-alignment
   test-cache-slots
   test-conv-im2col
   test-cosine-loss-final

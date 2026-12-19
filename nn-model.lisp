@@ -122,7 +122,16 @@
                   (tb-ffn1 component)
                   (tb-ffn2 component)
                   (tb-ln1 component)
-                  (tb-ln2 component)))))
+                  (tb-ln2 component)
+                  (tb-drop1 component)
+                  (tb-drop2 component)))))
+    ((typep component 'rnn-sequence)
+     ;; RNN-SEQUENCE 把参数/梯度委托给内部 CELL；COLLECT-ALL-LAYERS 必须
+     ;; 一并返回 CELL，否则「收集到的层」与 PARAMS 的 OWNER 集合不一致
+     ;; （例如按层做统计、冻结、检查时会漏掉真正持有参数的层）。
+     (cons component
+           (when (rnn-seq-cell component)
+             (collect-all-layers (rnn-seq-cell component)))))
     (t (list component))))
 
 (defun set-model-training! (model mode)
@@ -392,6 +401,15 @@
 		    (when (and is hs)
 		      (incf macs (* (or seq 1) 3 hs (+ is hs)))
 		      (incf params (* 3 hs (+ is hs 2))))))
+		 ((typep obj 'rnn-sequence)
+		  (when (rnn-seq-cell obj) (walk (rnn-seq-cell obj))))
+		 ((typep obj 'rnn-cell)
+		  (let ((is (rnn-input-size obj))
+			(hs (rnn-hidden-size obj)))
+		    (when (and is hs)
+		      ;; 单步 MACs；作为 RNN-SEQUENCE 子层时 SEQ 由输入形状给出
+		      (incf macs (* (or seq 1) hs (+ is hs)))
+		      (incf params (* hs (+ is hs 1))))))
 		 ((typep obj 'multi-head-attention)
 		  (let ((d (mha-embed-dim obj)))
 		    (incf params (* 4 d d))
@@ -1026,6 +1044,9 @@
                                :trainable (layer-trainable-p source))))
     (dolist (layer (seq-layers source))
       (seq-add! copy (copy-network layer)))
+    ;; 保留自定义的层名列表（SEQ-INSERT!/手工改名后可能与 LAYER-NAME 不同步）
+    (when (seq-layer-names source)
+      (setf (seq-layer-names copy) (copy-list (seq-layer-names source))))
     copy))
 
 (defmethod copy-network ((source residual))
@@ -1185,6 +1206,11 @@
     (when (rnn-wih source) (setf (rnn-wih copy) (vt-copy (rnn-wih source))))
     (when (rnn-whh source) (setf (rnn-whh copy) (vt-copy (rnn-whh source))))
     (when (rnn-bih source) (setf (rnn-bih copy) (vt-copy (rnn-bih source))))
+    ;; 链式调用状态（forward 会更新 rnn-state，并影响下一次 forward 的 h_prev）
+    ;; 属于可观察行为的一部分：深拷贝必须复制它，否则拷贝与源的下一次前向
+    ;; 会从不同隐状态出发（与 LSTM/GRU 复制 h-0/c-0 同理）。
+    (when (rnn-state source)
+      (setf (rnn-state copy) (vt-copy (rnn-state source))))
     copy))
 
 (defmethod copy-network ((source lstm))
