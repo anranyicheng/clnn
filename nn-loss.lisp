@@ -95,10 +95,18 @@
    历史实现用 (vt-eye n-classes) + vt-take 取 one-hot，每次调用都要分配
    n-classes×n-classes 的临时单位矩阵：4000 类时单次 122 MB、23 ms，
    50000 类时需要 20 GB，直接把整个训练进程 OOM。本实现为 O(batch×n-classes)。"
-  (let* ((flat (if (= (length (vt-shape target)) 1)
+  (let* ((tshape (vt-shape target))
+         (flat (if (= (length tshape) 1)
                    target
                    (vt-flatten target)))
          (n-total (vt-size flat)))
+    ;; 标签形状契约（契约文档 §10.2）：ce-loss 的 logits 是 (B, C)，
+    ;; 标签必须是长度为 B 的一维整数张量。历史实现把任意形状 FLATTEN 后
+    ;; 只检查数量不足、不检查多余，于是 (B, 5) 标签会被静默截断前 B 个，
+    ;; 多出的标签无声丢弃；这里要求形状严格为 (B,)。
+    (unless (and (= (length tshape) 1) (= n-total batch))
+      (error "ce-loss: 标签形状应为 (~a,)，实际为 ~a"
+             batch tshape))
     ;; 标签 dtype 契约（契约文档 §10.2）：必须是整数。
     ;; 历史实现的失败点是 (coerce (vt-ref …) 'fixnum) —— 浮点标签报
     ;; "0.5d0 can't be converted to type FIXNUM"，布尔标签报
@@ -106,8 +114,6 @@
     ;; "The value #C(1 0) is not of type REAL"：三处都在写了一半目标分布
     ;; 之后才炸，且文案不指向「标签」。
     (assert-index-dtype flat "ce-loss: 标签")
-    (when (< n-total batch)
-      (error "ce-loss: 标签数量 (~a) 少于 batch (~a)" n-total batch))
     ;; 先整体校验，避免写一半才报错
     (dotimes (i batch)
       (let ((idx (coerce (vt-ref flat i) 'fixnum)))
@@ -310,6 +316,10 @@ softmax = exp-s / sum-exp（无 eps），梯度每行和精确为 0，与 PyTorc
          (b1 (append (list batch) (make-list extra-dims :initial-element 1)))
          (cos-r (vt-reshape cos-vec b1))
          (norm-p-r (vt-reshape norm-p b1))
+         ;; 零向量保护：|p|=0 时 p/|p| 是 0/0。用 1 替换分母 0（此时分子
+         ;; predicted 全为 0，商自然为 0），避免产生 NaN；其余位置逐位不变。
+         (norm-p-safe-r
+           (vt-map (lambda (v) (if (zerop v) 1.0d0 v)) norm-p-r))
          (norm-t-r (vt-reshape norm-t b1))
          (denom-r (vt-reshape denom b1))
          ;; term1: t_i / D
@@ -317,7 +327,7 @@ softmax = exp-s / sum-exp（无 eps），梯度每行和精确为 0，与 PyTorc
          ;; term2: (dot / D) * (p_i / |p|) * (|t| / D)
          ;;       = cos(p,t) * (p_i / |p|) * (|t| / D)
          (term2 (vt-* cos-r
-                      (vt-/ predicted norm-p-r)
+                      (vt-/ predicted norm-p-safe-r)
                       (vt-/ norm-t-r denom-r)))
          (dcos (vt-- term1 term2))
          (grad (vt-scale dcos -1.0d0)))

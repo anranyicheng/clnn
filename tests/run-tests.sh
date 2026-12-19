@@ -29,6 +29,7 @@ FAST_TESTS=(
   test-architecture-fixes
   test-regression-fixes
   test-copy-network
+  test-logic-fixes
   test-cache-slots
   test-conv-im2col
   test-cosine-loss-final

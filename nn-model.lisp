@@ -146,24 +146,25 @@
   (set-model-training! model nil))
 
 (defun param-count (model &key trainable-only)
-  "统计模型参数量."
+  "统计模型参数量.
+
+   TRAINABLE-ONLY 为真时按每个参数的 OWNER 过滤（与 OPTIMIZER-STEP 的
+   跳过规则完全一致），而不是只看外层容器自身的 trainable 标志：
+   容器层（sequential/residual/transformer-block/rnn-sequence）的
+   PARAMS 会把子层参数摊平并保留各自的 OWNER，冻结子层（如 transformer
+   的 ffn1）必须被排除；反之容器本身即使标记 trainable=NIL，优化器仍会
+   更新其可训练子层，所以参数统计也应以 OWNER 为准。"
   (let ((total 0))
-    (labels
-	((count-in (obj)
-           (cond
-             ((typep obj 'sequential)
-              (dolist (l (seq-layers obj))
-                (count-in l)))
-             (t
-              (when (or (not trainable-only)
-                        (layer-trainable-p obj))
-                (dolist (p (params obj))
-                  ;; 协议修复: 取第三个元素
-                  (let ((tensor (third p)))
-                    (when tensor
-                      (incf total
-                            (reduce #'* (vt-shape tensor)))))))))))
-      (count-in model))
+    (dolist (p (params model))
+      ;; 协议约定 PARAMS 的每个元素为 (owner name tensor setter)
+      (let* ((owner (first p))
+             (tensor (third p))
+             (trainable
+               (or (not trainable-only)
+                   (not (typep owner 'layer))
+                   (layer-trainable-p owner))))
+        (when (and tensor trainable)
+          (incf total (reduce #'* (vt-shape tensor))))))
     total))
 
 (defun compute-grad-norm (model)
@@ -1009,6 +1010,15 @@
   ;; ---- 非层对象：直接返回自身 ----
   (:method ((source t)) source))
 
+(defmethod copy-network :around ((source layer))
+  "深拷贝同时保留 LAYER 的局部 TRAINING 覆盖状态（若源层从未设置过，
+   则保持新对象该槽 unbound，继续跟随全局 *TRAINING-MODE*）。"
+  (let ((copy (call-next-method)))
+    (when (and (typep copy 'layer)
+               (slot-boundp source 'training))
+      (setf (slot-value copy 'training) (slot-value source 'training)))
+    copy))
+
 ;;; ---------- 容器层 ----------
 
 (defmethod copy-network ((source sequential))
@@ -1037,8 +1047,13 @@
           (tb-ffn1 copy) (copy-network (tb-ffn1 source))
           (tb-ffn2 copy) (copy-network (tb-ffn2 source))
           (tb-ln1  copy) (copy-network (tb-ln1  source))
-          (tb-ln2  copy) (copy-network (tb-ln2  source)))
-    ;; drop1/drop2 无状态，构造时已按同一 dropout-rate 创建，无需替换
+          (tb-ln2  copy) (copy-network (tb-ln2  source))
+          ;; drop1/drop2 虽然无参数，但 p / inverted / training 都是可改配置，
+          ;; 不能假设仍等于构造时的 DROPOUT-RATE。
+          (tb-drop1 copy) (and (tb-drop1 source)
+                               (copy-network (tb-drop1 source)))
+          (tb-drop2 copy) (and (tb-drop2 source)
+                               (copy-network (tb-drop2 source))))
     copy))
 
 ;;; ---------- 全连接 / 卷积 / 池化 ----------
@@ -1049,6 +1064,8 @@
                           :activation (dense-activation source)
                           :use-bias (dense-use-bias-p source)
                           :leaky-alpha (dense-leaky-alpha source)
+                          :weight-init (dense-weight-init source)
+                          :bias-init (dense-bias-init source)
                           :name (copy-layer-name source)
                           :trainable (layer-trainable-p source))))
     (when (dense-weights source)
@@ -1421,6 +1438,21 @@
       ;; 不显式初始化的话 PARAM-COUNT 会返回 0，训练前也无法检查参数量。
       (rnn-sequence
        (when (rnn-seq-cell l) (ensure-rnn-cell-params (rnn-seq-cell l))))
+      ;; 归一化层的参数不依赖输入维度（num-features / normalized-shape
+      ;; 构造时已知），同样可以立即初始化；否则 build-model 之后
+      ;; PARAM-COUNT 仍为 0，直到第一次 forward 才"凭空"长出参数。
+      (batch-norm
+       (unless (bn-gamma l)
+         (let ((nf (bn-num-features l)))
+           (setf (bn-gamma l) (vt-ones (list nf))
+                 (bn-beta l) (vt-zeros (list nf))
+                 (bn-running-mean l) (vt-zeros (list nf))
+                 (bn-running-var l) (vt-ones (list nf))))))
+      (layer-norm
+       (unless (ln-gamma l)
+         (let ((shape (ln-normalized-shape l)))
+           (setf (ln-gamma l) (vt-ones shape)
+                 (ln-beta l) (vt-zeros shape)))))
       ;; Embedding 只需知道词表大小即可初始化
       (embedding
        (unless (emb-weight l)
@@ -1428,9 +1460,23 @@
 	 (forward l (vt-from-sequence '(0) :dtype :int64))))
       (t nil)))
 
-  ;; 2. 如果提供了 dummy-input，跑一次前向传播打通剩余层
+  ;; 2. 如果提供了 dummy-input，跑一次前向传播打通剩余层。
+  ;;    这是「形状推断」的干跑，不是一次真实训练步：必须避免副作用
+  ;;    （后果见 build-model 文档"模型处于干净可用状态"）：
+  ;;     · 默认切到推理模式，避免 dropout 掷随机数污染随机流；
+  ;;     · 快照/还原 BN 运行统计量，即使某层被显式 set-training! 成训练态，
+  ;;       也不会被 dummy 输入（例如全零）污染 running-mean/var。
   (when dummy-input
-    (forward model dummy-input))
+    (let ((bn-stats
+            (loop for l in (collect-all-layers model)
+                  when (typep l 'batch-norm)
+                    collect (list l (bn-running-mean l) (bn-running-var l)))))
+      (let ((*training-mode* nil))
+        (forward model dummy-input))
+      (dolist (entry bn-stats)
+        (destructuring-bind (l rm rv) entry
+          (setf (bn-running-mean l) rm
+                (bn-running-var l) rv)))))
 
   ;; 3. 核心步骤：清理 dry-run 留下的所有垃圾缓存。
   ;;    dry-run 之后不接 backward，所以用「清全部」的 CLEAR-STEP-CACHES!，

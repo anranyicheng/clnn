@@ -604,7 +604,13 @@
       (vt-reshape out-vt (list batch channels oh ow)))))
 
 (defmethod backward ((l avg-pool2d) grad-output)
-  (let* ((input (apool-input-cache l))
+  ;; GRAD-OUTPUT 可能是非连续视图（转置 / 切片链）。下面按 ROW-MAJOR
+  ;; 线性下标直接读底层 GO-DATA，必须先转成连续副本，否则读到的是
+  ;; 底层存储的物理顺序（与 MAX-POOL2D 的处理一致）。
+  (let* ((grad-output (if (vt-contiguous-p grad-output)
+                          grad-output
+                          (vt-contiguous grad-output)))
+         (input (apool-input-cache l))
          (shape (vt-shape input))
          (batch (first shape))
 	 (channels (second shape))

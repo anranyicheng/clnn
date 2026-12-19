@@ -54,7 +54,12 @@
                          :dtype (value-float-dtype (vt-dtype input)))))
              (setf (dropout-mask-cache l) mask)
              (vt-* input mask)))))
-      input))
+      ;; 推理态是恒等映射，必须清掉上次训练态残留的 MASK-CACHE：
+      ;; BACKWARD 依据 MASK 是否为 NIL 判断是否缩放梯度，若不清，
+      ;; 「训练前向 → 推理前向 → 反向」会沿用旧掩码，静默算出错误梯度。
+      (progn
+        (setf (dropout-mask-cache l) nil)
+        input)))
 
 (defmethod backward ((l dropout) grad-output)
   ;; 依据「前向是否真的生成了 mask」分支，而不是反向时的 training-p。
@@ -428,12 +433,17 @@
                         grad-output))
              (batch-axes (loop for i below start-axis collect i))
              (norm-axes  (loop for i from start-axis below rank collect i)))
+        ;; DGAMMA / DBETA 的公式与 BATCH-NORM 一致，直接对 GRAD-OUTPUT 求和：
+        ;;   dgamma = sum_batch(grad_output * xhat)
+        ;;   dbeta  = sum_batch(grad_output)
+        ;; 不能用 DXHAT（它已经乘过 gamma）—— 否则 gamma ≠ 1 时
+        ;; dgamma/dbeta 会再多乘一次 gamma（gamma=1 的 gradcheck 看不出来）。
         (when (ln-affine-p l)
           (setf (ln-dgamma l)
-                (%vt-sum-over-axes (vt-* dxhat xhat)
+                (%vt-sum-over-axes (vt-* grad-output xhat)
                                    batch-axes :keepdims nil))
           (setf (ln-dbeta l)
-                (%vt-sum-over-axes dxhat
+                (%vt-sum-over-axes grad-output
                                    batch-axes :keepdims nil)))
         (let* ((sum-dxhat
                  (%vt-sum-over-axes dxhat norm-axes :keepdims t))
